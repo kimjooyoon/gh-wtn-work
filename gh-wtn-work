@@ -1,0 +1,63 @@
+#!/usr/bin/env node
+'use strict'
+const {execFileSync}=require('node:child_process')
+const {createHash}=require('node:crypto')
+const {readFileSync}=require('node:fs')
+const {join}=require('node:path')
+const {pathToFileURL}=require('node:url')
+const pins={"wtn.work.mjs":"dcaffe422cfc81647e37f6c2ca15613b5a43f424cbd37fdf1b4b47b9c9fabdf1","wtn.work.batch.mjs":"5ceb0a40350f25b1dd3b1ba9e8468f5e5cc9dc5c1795d21b71a4d87f25ee6960"}
+const safe={v:1,start:false,claim:false,pay:false,payment_verified:false,eligibility:null}
+const check=(ok)=>{if(!ok)throw Error('hold')}
+const graph={...safe,id:'gh.wtn.work.1',audience:'software_agent',purpose:'Filter public GitHub issue bounties before allocating work. Keep each offer separate.',node:'>=22.13.0',inputs:['array_of_1_to_100_public_github_issue_urls','jobbi_json_feed'],max_bytes:4194304,network_default:false,commands:{graph:'offline capabilities',example:'offline input',request:'offline GitHub query for inspection',check:'one authenticated GitHub GraphQL request using gh',replay:'offline review of {input,response}',offer:'optional public nonbinding price survey'},check_example:'gh wtn-work example | gh wtn-work check',api:'https://api.github.com/graphql',feed:'https://jobbi.org/gigs.json',fetch_feed:false,filter:['lane_agent','claims_open_true','listed_positive','direct_issue_link'],limit:100,signals:['assigned','locked','rewarded_label','label_window'],exit:{0:'review only or offline output',2:'hold'},flags_are_advisory:true,credentials:'GitHub CLI only. Never send credentials as input.',retention:'No local task storage or WTN telemetry.',review:'Recheck the board terms and original issue before work. No claim, order or funding check.',operator:'kimjooyoon',independent_project:true}
+async function stdin(){
+ const parts=[];let size=0
+ for await(const part of process.stdin){size+=part.length;check(size<=graph.max_bytes);parts.push(part)}
+ return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(parts)))
+}
+function select(input){
+ if(Array.isArray(input)){
+  check(input.length>0&&input.length<=graph.limit)
+  return {scope:'supplied_links',urls:input,idx:input.map((_,i)=>i),total:input.length}
+ }
+ check(input&&Array.isArray(input.items)&&input.items.length<=20000)
+ const idx=[],urls=[]
+ for(const [i,item] of input.items.entries()){
+  const t=item?._jobbi
+  if(t?.lane!=='agent'||t.claims_open!==true||!Number.isFinite(t.reward?.amount)||t.reward.amount<=0)continue
+  if(typeof item.url!=='string'||!/^https:\/\/github\.com\/[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9_.-]{1,100}\/issues\/[1-9]\d{0,8}$/.test(item.url))continue
+  idx.push(i);urls.push(item.url);check(urls.length<=graph.limit)
+ }
+ check(urls.length>0)
+ return {scope:'filtered_jobbi_links',urls,idx,total:input.items.length}
+}
+function gh(query){
+ const body=JSON.stringify(query)
+ const input=execFileSync('gh',['api','--hostname','github.com','graphql','--input','-'],{input:body,encoding:'utf8',maxBuffer:524288,timeout:25000,stdio:['pipe','pipe','pipe'],shell:false})
+ return JSON.parse(input)
+}
+async function run(){
+ const [major,minor]=process.versions.node.split('.').map(Number)
+ check(major>22||major===22&&minor>=13)
+ for(const [name,pin] of Object.entries(pins))check(createHash('sha256').update(readFileSync(join(__dirname,name))).digest('hex')===pin)
+ const lib=await import(pathToFileURL(join(__dirname,'wtn.work.batch.mjs')))
+ const [op='graph',...extra]=process.argv.slice(2)
+ check(Object.hasOwn(graph.commands,op)&&!extra.length)
+ if(op==='graph')return graph
+ if(op==='example')return lib.example
+ if(op==='offer')return lib.interest
+ const arg=await stdin()
+ const {scope,urls,idx,total}=select(op==='replay'?arg?.input:arg)
+ const query=lib.request(urls)
+ if(op==='request')return query
+ const res=op==='check'?gh(query):arg.response
+ const view=lib.review({urls,response:res})
+ if(view.decision==='hold')return view
+ const results=view.results.map(r=>({...r,input_index:idx[r.i],first_input_index:idx[r.first]}))
+ return {...view,source:scope,source_rows:total,unselected:total-urls.length,live:op==='check',results}
+}
+run().then(value=>{
+ console.log(JSON.stringify(value))
+ if(value.decision==='hold')process.exitCode=2
+}).catch(()=>{
+ console.log(JSON.stringify({...safe,decision:'hold',reason:'check_input_or_execution',results:[]}));process.exitCode=2
+})
